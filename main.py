@@ -6,7 +6,7 @@ import time
 import random
 import subprocess
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
 
 from apify_client import ApifyClient
@@ -26,7 +26,7 @@ print("=" * 65)
 # ------------------------------------------------
 SPREADSHEET_ID = "1sC7GjpUDwu1umWos_C7chJ3ejP1ZR5gIwvmmn7lnK0U"
 TARGET_WORKSHEET_NAME = "Insta YT Gaming only"
-DRIVE_FOLDER_ID = "1Sb1oJ6i5oQNv_gesWmeHg8_ouFYyQVOd"
+FALLBACK_DRIVE_FOLDER_ID = "1Sb1oJ6i5oQNv_gesWmeHg8_ouFYyQVOd"
 
 CHANNEL_URL = "https://www.youtube.com/@hesitationisdefeatt"
 APIFY_TOKEN = "apify_api_uzuqFiYUIWfRLnGD7xmlddXFs12mBR49raTj"
@@ -35,7 +35,6 @@ GOOGLE_TOKEN_JSON = os.environ["GOOGLE_TOKEN_JSON"].strip()
 MAIN_ACTOR = "hydedata/youtube-scraper"
 TRANSCRIPT_ACTOR = "ytapi/youtube-transcript-scraper"
 
-START_DATE = "2026-11-16"
 MAX_VIDEOS_PER_TAB = 100
 MAX_TRANSCRIPT_VIDEOS = 100
 
@@ -62,37 +61,10 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
+
 # ------------------------------------------------
-# 2. INITIALIZE APIFY CLIENT & SCHEMA HELPERS
+# 2. DATE & RECORD PARSING HELPERS
 # ------------------------------------------------
-print("\n[1/6] Initializing Apify client...")
-apify = ApifyClient(APIFY_TOKEN)
-
-
-def get_actor_input_properties(actor_id: str) -> dict:
-    api_actor_id = actor_id.replace("/", "~")
-    url = f"https://api.apify.com/v2/acts/{api_actor_id}/builds/default"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {APIFY_TOKEN}"})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        data = payload.get("data", {})
-        raw_schema = data.get("inputSchema") or data.get("actorDefinition", {}).get("input") or {}
-        if isinstance(raw_schema, str):
-            raw_schema = json.loads(raw_schema)
-        return raw_schema.get("properties", {}) if isinstance(raw_schema, dict) else {}
-    except Exception:
-        return {}
-
-
-def get_run_attr(run_obj, attr_snake: str, attr_camel: str):
-    if run_obj is None:
-        return None
-    if isinstance(run_obj, dict):
-        return run_obj.get(attr_camel) or run_obj.get(attr_snake)
-    return getattr(run_obj, attr_snake, None)
-
-
 def parse_publish_date(raw_val) -> datetime | None:
     if not raw_val:
         return None
@@ -139,7 +111,15 @@ def parse_publish_date(raw_val) -> datetime | None:
     except ValueError:
         pass
 
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y", "%m/%d/%Y", "%b %d, %Y", "%B %d, %Y"):
+    for fmt in (
+        "%Y-%m-%d",
+        "%d.%m.%Y",
+        "%Y/%m/%d",
+        "%d-%m-%Y",
+        "%m/%d/%Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+    ):
         try:
             return datetime.strptime(s[:20], fmt).replace(tzinfo=timezone.utc)
         except ValueError:
@@ -161,12 +141,34 @@ def is_short_record(rec: dict) -> bool:
     return True
 
 
-print("Apify client ready.")
+def get_actor_input_properties(actor_id: str) -> dict:
+    api_actor_id = actor_id.replace("/", "~")
+    url = f"https://api.apify.com/v2/acts/{api_actor_id}/builds/default"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {APIFY_TOKEN}"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        data = payload.get("data", {})
+        raw_schema = data.get("inputSchema") or data.get("actorDefinition", {}).get("input") or {}
+        if isinstance(raw_schema, str):
+            raw_schema = json.loads(raw_schema)
+        return raw_schema.get("properties", {}) if isinstance(raw_schema, dict) else {}
+    except Exception:
+        return {}
+
+
+def get_run_attr(run_obj, attr_snake: str, attr_camel: str):
+    if run_obj is None:
+        return None
+    if isinstance(run_obj, dict):
+        return run_obj.get(attr_camel) or run_obj.get(attr_snake)
+    return getattr(run_obj, attr_snake, None)
+
 
 # ------------------------------------------------
-# 3. CONNECT TO GOOGLE SHEETS & DRIVE (HEADLESS OAUTH)
+# 3. CONNECT TO GOOGLE SHEETS & DRIVE FIRST
 # ------------------------------------------------
-print("\n[2/6] Connecting to Google Sheets & Drive...")
+print("\n[1/6] Connecting to Google Sheets & Drive...")
 token_info = json.loads(GOOGLE_TOKEN_JSON)
 google_creds = Credentials.from_authorized_user_info(token_info, SCOPES)
 if not google_creds.valid:
@@ -234,8 +236,9 @@ standard_row_height = (
 )
 
 # ------------------------------------------------
-# 4. ALIGN STRICTLY TO THE 15 EXISTING SHEET COLUMNS
+# 4. SCAN SHEET FOR LATEST k{N}.mp4, UPLOAD DATE & DRIVE FOLDER ID
 # ------------------------------------------------
+print("\n[2/6] Scanning Google Sheet for latest file name, upload date, and Drive folder...")
 raw_sheet_values = worksheet.get_all_values()
 raw_headers = list(raw_sheet_values[0]) if raw_sheet_values else []
 data_rows = raw_sheet_values[1:] if len(raw_sheet_values) > 1 else []
@@ -257,36 +260,94 @@ for old_row in data_rows:
         for idx in source_col_indices
     ])
 
-default_sheet_folder_id = ""
+fn_col_idx = col_index["File Name"]
+pub_col_idx = col_index["YouTube Published Date"]
 folder_col_idx = col_index["Drive Folder ID"]
-for r in sheet_values[1:]:
-    val = r[folder_col_idx].strip()
-    if val:
-        default_sheet_folder_id = val
-        break
-
-base_start_dt = parse_publish_date(START_DATE)
-if base_start_dt is None:
-    raise ValueError(f"Invalid START_DATE format: '{START_DATE}'. Use YYYY-MM-DD.")
-
-existing_id_to_row = {}
 yt_id_col_idx = col_index["YouTube Video ID"]
-for row_number, row in enumerate(sheet_values[1:], start=1):
+
+k_pattern = re.compile(r"^k[-_]?(\d+)(?:\.[^.]+)?$", re.IGNORECASE)
+
+max_k_in_sheet = 0
+highest_k_row_idx = 0
+latest_k_filename = ""
+latest_k_raw_date = ""
+latest_k_folder_id = ""
+fallback_sheet_folder_id = ""
+existing_ids = set()
+
+for row_idx, row in enumerate(sheet_values[1:], start=1):
     vid = row[yt_id_col_idx].strip()
     if vid:
-        existing_id_to_row[vid] = row_number
+        existing_ids.add(vid)
 
-existing_ids = set(existing_id_to_row.keys())
-cutoff_date_str = base_start_dt.strftime("%Y-%m-%d")
+    f_id = row[folder_col_idx].strip()
+    if f_id and not fallback_sheet_folder_id:
+        fallback_sheet_folder_id = f_id
 
-print(f"\nExisting YouTube IDs in '{worksheet.title}': {len(existing_ids)}")
-print(f"Using exact {len(headers)} columns (no new columns created).")
-print(f"Fetching all Shorts published on or after: {cutoff_date_str} (duplicates excluded)")
+    fname = row[fn_col_idx].strip()
+    if fname:
+        m = k_pattern.match(fname)
+        if m:
+            k_val = int(m.group(1))
+            if k_val >= max_k_in_sheet:
+                max_k_in_sheet = k_val
+                highest_k_row_idx = row_idx
+                latest_k_filename = fname
+                latest_k_raw_date = row[pub_col_idx].strip()
+                latest_k_folder_id = f_id
+        elif highest_k_row_idx == 0:
+            highest_k_row_idx = row_idx
+
+DRIVE_FOLDER_ID = latest_k_folder_id or fallback_sheet_folder_id or FALLBACK_DRIVE_FOLDER_ID
+latest_dt = parse_publish_date(latest_k_raw_date)
+if latest_dt is None:
+    raise RuntimeError(
+        f"Could not parse 'YouTube Published Date' ('{latest_k_raw_date}') from latest file row '{latest_k_filename}'."
+    )
+
+cutoff_date: date = latest_dt.date()
+
+print(f"Latest file in sheet:        {latest_k_filename} (sheet row {highest_k_row_idx + 1})")
+print(f"Latest upload date in sheet: {latest_k_raw_date} -> cutoff > {cutoff_date.isoformat()}")
+print(f"Drive Folder ID from sheet:  {DRIVE_FOLDER_ID}")
+print(f"Existing YouTube IDs count:  {len(existing_ids)}")
+
+# Also check Drive folder so k-numbers never collide
+existing_drive_yt_map = {}
+max_k_in_drive = 0
+yt_desc_pattern = re.compile(r"YouTube ID:\s*([A-Za-z0-9_-]+)", re.IGNORECASE)
+
+page_token = None
+while True:
+    resp = drive_execute_with_retry(
+        drive_service.files().list(
+            q=f"'{DRIVE_FOLDER_ID}' in parents and trashed = false",
+            fields="nextPageToken, files(id, name, description)",
+            pageSize=1000,
+            pageToken=page_token
+        )
+    )
+    for f in resp.get("files", []):
+        fname = f.get("name", "").strip()
+        m = k_pattern.match(fname)
+        if m:
+            max_k_in_drive = max(max_k_in_drive, int(m.group(1)))
+        desc = f.get("description") or ""
+        dm = yt_desc_pattern.search(desc)
+        if dm and not fname.lower().startswith("tk"):
+            existing_drive_yt_map[dm.group(1)] = {"id": f.get("id", ""), "name": fname}
+    page_token = resp.get("nextPageToken")
+    if not page_token:
+        break
+
+current_k = max(max_k_in_sheet, max_k_in_drive)
+print(f"Next new video will be named: k{current_k + 1}.mp4 (thumbnail: tk{current_k + 1}.<ext>)")
 
 # ------------------------------------------------
-# 5. RUN APIFY YOUTUBE SCRAPER (SHORTS ONLY)
+# 5. SCRAPE SHORTS & FILTER STRICTLY AFTER LATEST SHEET DATE
 # ------------------------------------------------
-print("\n[3/6] Running the YouTube scraper (Shorts only)...")
+print("\n[3/6] Checking channel for new Shorts uploaded after", cutoff_date.isoformat(), "...")
+apify = ApifyClient(APIFY_TOKEN)
 main_props = get_actor_input_properties(MAIN_ACTOR)
 
 
@@ -328,21 +389,15 @@ def build_main_actor_input(tab_name: str) -> dict:
 
 
 all_records = []
-for tab in ["shorts"]:
-    print(f"Scraping channel tab: {tab}...")
-    try:
-        actor_run = apify.actor(MAIN_ACTOR).call(run_input=build_main_actor_input(tab))
-        dataset_id = get_run_attr(actor_run, "default_dataset_id", "defaultDatasetId")
-        if dataset_id:
-            items = list(apify.dataset(dataset_id).iterate_items())
-            print(f"  -> Received {len(items)} records from {tab}.")
-            all_records.extend(items)
-    except Exception as e:
-        print(f"  -> Scraping error for {tab}: {e}")
+actor_run = apify.actor(MAIN_ACTOR).call(run_input=build_main_actor_input("shorts"))
+dataset_id = get_run_attr(actor_run, "default_dataset_id", "defaultDatasetId")
+if dataset_id:
+    all_records = list(apify.dataset(dataset_id).iterate_items())
+print(f"Scraped {len(all_records)} raw items from Shorts tab.")
 
 records_by_id = {}
 skipped_non_short = 0
-skipped_before_start = 0
+skipped_on_or_before_cutoff = 0
 skipped_duplicates = 0
 
 for rec in all_records:
@@ -360,10 +415,12 @@ for rec in all_records:
     raw_pub = rec.get("publishedDate") or rec.get("publishedAt") or rec.get("uploadDate") or rec.get("date")
     pub_dt = parse_publish_date(raw_pub)
     if pub_dt is None:
-        print(f"  -> Skipping {vid_str}: missing/unparseable publish date ({raw_pub}).")
+        print(f"  -> Skipping {vid_str}: unparseable publish date ({raw_pub}).")
         continue
-    if pub_dt < base_start_dt:
-        skipped_before_start += 1
+
+    # Strictly AFTER the date of the latest k-file in the spreadsheet
+    if pub_dt.date() <= cutoff_date:
+        skipped_on_or_before_cutoff += 1
         continue
 
     if vid_str in existing_ids or vid_str in records_by_id:
@@ -372,22 +429,33 @@ for rec in all_records:
 
     records_by_id[vid_str] = rec
 
-records = list(records_by_id.values())
-print(
-    f"Unique Shorts after {cutoff_date_str} ready to process: {len(records)} "
-    f"(skipped: {skipped_duplicates} duplicates, "
-    f"{skipped_before_start} before {cutoff_date_str}, "
-    f"{skipped_non_short} non-shorts)"
+new_records = list(records_by_id.values())
+new_records.sort(
+    key=lambda r: parse_publish_date(
+        r.get("publishedDate") or r.get("publishedAt") or r.get("uploadDate") or r.get("date")
+    ) or datetime.min.replace(tzinfo=timezone.utc)
 )
 
+print(
+    f"New Shorts strictly after {cutoff_date.isoformat()}: {len(new_records)} "
+    f"(skipped: {skipped_on_or_before_cutoff} on/before {cutoff_date.isoformat()}, "
+    f"{skipped_duplicates} duplicates, {skipped_non_short} non-shorts)"
+)
+
+if not new_records:
+    print("\n" + "=" * 65)
+    print("   NO NEW SHORTS PUBLISHED AFTER", cutoff_date.isoformat(), "— NOTHING TO DO")
+    print("=" * 65)
+    sys.exit(0)
+
 # ------------------------------------------------
-# 6. FETCH PUBLIC TRANSCRIPTS
+# 6. FETCH PUBLIC TRANSCRIPTS ONLY FOR NEW SHORTS
 # ------------------------------------------------
-print("\n[4/6] Fetching available public transcripts...")
+print("\n[4/6] Fetching public transcripts for new Shorts...")
 transcript_by_id = {}
 transcript_urls = []
 
-for r in [rec for rec in records if not rec.get("transcript")][:MAX_TRANSCRIPT_VIDEOS]:
+for r in [rec for rec in new_records if not rec.get("transcript")][:MAX_TRANSCRIPT_VIDEOS]:
     vid = r.get("videoId") or r.get("id")
     url = r.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else None)
     if url:
@@ -423,62 +491,19 @@ if transcript_urls:
                     transcript_by_id[str(item_id)] = item
         print(f"Transcripts matched: {len(transcript_by_id)}")
     except Exception as e:
-        print(f"Transcript actor error (continuing metadata update): {e}")
+        print(f"Transcript actor warning (continuing): {e}")
 
 # ------------------------------------------------
-# 7. DOWNLOAD & UPLOAD NEW VIDEOS (k{N}.mp4 + tk{N}.{ext})
+# 7. DOWNLOAD & UPLOAD VIDEO (k{N}.mp4) + THUMBNAIL (tk{N}.{ext})
 # ------------------------------------------------
-print("\n[5/6] Checking for Shorts to download...")
-drive_folder_name = DRIVE_FOLDER_ID
-
-
-def scan_k_state_and_anchor_row() -> tuple[int, int, dict[str, dict]]:
-    max_k = 0
-    highest_k_row_idx = 0
-    drive_yt_map = {}
-    k_pattern = re.compile(r"^k[-_]?(\d+)(?:\.[^.]+)?$", re.IGNORECASE)
-    yt_desc_pattern = re.compile(r"YouTube ID:\s*([A-Za-z0-9_-]+)", re.IGNORECASE)
-    fn_col_idx = col_index["File Name"]
-
-    for row_idx, row in enumerate(sheet_values[1:], start=1):
-        cell_val = row[fn_col_idx].strip() if fn_col_idx < len(row) else ""
-        if cell_val:
-            m = k_pattern.match(cell_val)
-            if m:
-                k_val = int(m.group(1))
-                if k_val >= max_k:
-                    max_k = k_val
-                    highest_k_row_idx = row_idx
-            elif highest_k_row_idx == 0:
-                highest_k_row_idx = row_idx
-
-    try:
-        page_token = None
-        while True:
-            resp = drive_execute_with_retry(
-                drive_service.files().list(
-                    q=f"'{DRIVE_FOLDER_ID}' in parents and trashed = false",
-                    fields="nextPageToken, files(id, name, description)",
-                    pageSize=1000,
-                    pageToken=page_token
-                )
-            )
-            for f in resp.get("files", []):
-                fname = f.get("name", "").strip()
-                m = k_pattern.match(fname)
-                if m:
-                    max_k = max(max_k, int(m.group(1)))
-                desc = f.get("description") or ""
-                dm = yt_desc_pattern.search(desc)
-                if dm and not fname.lower().startswith("tk"):
-                    drive_yt_map[dm.group(1)] = {"id": f.get("id", ""), "name": fname}
-            page_token = resp.get("nextPageToken")
-            if not page_token:
-                break
-    except Exception as e:
-        print(f"Note: Drive folder scan skipped ({e}); using Sheet k-numbers.")
-
-    return max_k, highest_k_row_idx, drive_yt_map
+print("\n[5/6] Downloading and uploading new Shorts to Google Drive...")
+folder_info = drive_execute_with_retry(
+    drive_service.files().get(fileId=DRIVE_FOLDER_ID, fields="id,name,mimeType")
+)
+if folder_info.get("mimeType") != "application/vnd.google-apps.folder":
+    raise ValueError("Supplied Drive ID is not a folder.")
+drive_folder_name = folder_info.get("name", DRIVE_FOLDER_ID)
+print(f"Target Drive folder: {drive_folder_name}")
 
 
 def download_thumbnail_fallback(record: dict, output_dir: Path, base_name: str):
@@ -512,9 +537,9 @@ def download_thumbnail_fallback(record: dict, output_dir: Path, base_name: str):
     return None
 
 
-def download_and_upload_media(record: dict, k_num: int) -> dict:
+def download_and_upload_media(record: dict, k_num: int) -> dict | None:
     vid = str(record.get("videoId") or record.get("id"))
-    video_url = record.get("url") or record.get("videoUrl") or f"https://www.youtube.com/watch?v={vid}"
+    video_url = f"https://www.youtube.com/watch?v={vid}"
     base_name = f"k{k_num}"
     video_drive_name = f"{base_name}.mp4"
 
@@ -523,23 +548,44 @@ def download_and_upload_media(record: dict, k_num: int) -> dict:
     for stale in output_dir.glob(f"{base_name}*"):
         stale.unlink(missing_ok=True)
 
-    try:
-        subprocess.run([
+    client_strategies = [
+        ["--js-runtimes", "node", "--extractor-args", "youtube:player_client=android,web"],
+        ["--js-runtimes", "node", "--extractor-args", "youtube:player_client=ios,web"],
+        ["--js-runtimes", "node"]
+    ]
+
+    downloaded_ok = False
+    last_err = ""
+    for extra_args in client_strategies:
+        for stale in output_dir.glob(f"{base_name}*"):
+            stale.unlink(missing_ok=True)
+        cmd = [
             sys.executable, "-m", "yt_dlp",
-            "-f", "bv*+ba/b",
+            *extra_args,
+            "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
             "--merge-output-format", "mp4",
             "--write-thumbnail",
-            "--no-playlist", "--no-warnings",
+            "--no-playlist",
+            "--no-warnings",
             "-o", str(output_dir / f"{base_name}.%(ext)s"),
             video_url
-        ], check=True, capture_output=True, text=True)
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            downloaded_ok = True
+            break
+        last_err = (res.stderr or res.stdout or "").strip()
+
+    try:
+        if not downloaded_ok:
+            raise RuntimeError(f"yt-dlp failed for {vid}: {last_err[-400:]}")
 
         video_files = [
             f for f in output_dir.glob(f"{base_name}.*")
             if f.is_file() and f.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}
         ]
         if not video_files:
-            raise FileNotFoundError("No video output file produced by yt-dlp.")
+            raise FileNotFoundError(f"No video file produced by yt-dlp for {vid}.")
 
         uploaded_video = drive_execute_with_retry(
             drive_service.files().create(
@@ -570,58 +616,39 @@ def download_and_upload_media(record: dict, k_num: int) -> dict:
         else:
             status_msg = f"Uploaded: {video_drive_name} (no thumbnail found)"
 
-        for temp_f in output_dir.glob(f"{base_name}*"):
-            temp_f.unlink(missing_ok=True)
-
         return {"filename": video_drive_name, "file_id": uploaded_video["id"], "status": status_msg}
 
     except Exception as e:
-        print(f"Download/upload failed for {vid}: {e}")
+        print(f"ERROR processing {vid}: {e}")
+        return None
+    finally:
         for temp_f in output_dir.glob(f"{base_name}*"):
             temp_f.unlink(missing_ok=True)
-        return {"filename": "", "file_id": "", "status": f"Failed: {str(e)[:300]}"}
 
-
-current_k, highest_k_row_idx, existing_drive_yt_map = scan_k_state_and_anchor_row()
-print(f"Highest existing k-number detected: k{current_k} (at sheet row {highest_k_row_idx + 1})")
-
-new_records = [
-    r for r in records
-    if str(r.get("videoId") or r.get("id")) not in existing_ids
-]
-new_records.sort(
-    key=lambda r: parse_publish_date(
-        r.get("publishedDate") or r.get("publishedAt") or r.get("uploadDate") or r.get("date")
-    ) or datetime.min.replace(tzinfo=timezone.utc)
-)
-print(f"New Shorts eligible for download: {len(new_records)}")
 
 download_results = {}
-if new_records:
-    folder_info = drive_execute_with_retry(
-        drive_service.files().get(fileId=DRIVE_FOLDER_ID, fields="id,name,mimeType")
-    )
-    if folder_info.get("mimeType") != "application/vnd.google-apps.folder":
-        raise ValueError("Supplied Drive ID is not a folder.")
-    drive_folder_name = folder_info.get("name", DRIVE_FOLDER_ID)
-    print(f"Connected to Drive folder: {drive_folder_name}")
+for rec in new_records:
+    vid = str(rec.get("videoId") or rec.get("id"))
+    if vid in existing_drive_yt_map:
+        existing_file = existing_drive_yt_map[vid]
+        print(f"Video {vid} already in Drive as {existing_file['name']}; linking to sheet.")
+        download_results[vid] = {
+            "filename": existing_file["name"],
+            "file_id": existing_file["id"],
+            "status": f"Already in Drive: {existing_file['name']}"
+        }
+        continue
 
-    for rec in new_records:
-        vid = str(rec.get("videoId") or rec.get("id"))
-        if vid in existing_drive_yt_map:
-            existing_file = existing_drive_yt_map[vid]
-            print(f"Skipping Drive upload for {vid}: already in Drive as {existing_file['name']}")
-            download_results[vid] = {
-                "filename": existing_file["name"],
-                "file_id": existing_file["id"],
-                "status": f"Already in Drive: {existing_file['name']}"
-            }
-            continue
-        current_k += 1
-        download_results[vid] = download_and_upload_media(rec, current_k)
+    next_k = current_k + 1
+    result = download_and_upload_media(rec, next_k)
+    if result is not None and result.get("filename"):
+        current_k = next_k
+        download_results[vid] = result
+    else:
+        print(f"Skipping sheet row insertion for {vid} so it can be retried cleanly on next run.")
 
 # ------------------------------------------------
-# 8. WRITE DATA TO GOOGLE SHEETS & LOCK ROW/COLUMN DIMENSIONS
+# 8. WRITE COMPLETED ROWS TO GOOGLE SHEETS
 # ------------------------------------------------
 print("\n[6/6] Updating Google Sheets...")
 
@@ -634,23 +661,25 @@ def safe_text(val) -> str:
     return str(val)
 
 
-def build_row_values(record: dict) -> dict:
+def build_row_values(record: dict, dl_info: dict) -> dict:
     vid = str(record.get("videoId") or record.get("id") or "")
     t_rec = transcript_by_id.get(vid, {})
     transcript = str(
         record.get("transcript") or t_rec.get("transcript") or t_rec.get("text") or t_rec.get("fullText") or ""
     )[:45000]
 
-    dl_info = download_results.get(vid, {})
+    raw_pub = record.get("publishedDate") or record.get("publishedAt") or record.get("uploadDate") or record.get("date")
+    pub_dt = parse_publish_date(raw_pub)
+    formatted_pub_date = pub_dt.strftime("%Y-%m-%d") if pub_dt else safe_text(raw_pub)
 
     values = {
-        "File Name": dl_info.get("filename") or "",
+        "File Name": dl_info["filename"],
         "Title": record.get("title"),
         "Description": record.get("description") or record.get("text"),
-        "Drive Folder ID": default_sheet_folder_id,
+        "Drive Folder ID": DRIVE_FOLDER_ID,
         "YouTube Video ID": vid,
-        "YouTube Video URL": record.get("url") or record.get("videoUrl") or f"https://www.youtube.com/watch?v={vid}",
-        "YouTube Published Date": record.get("publishedDate") or record.get("publishedAt") or record.get("uploadDate") or record.get("date"),
+        "YouTube Video URL": record.get("url") or record.get("videoUrl") or f"https://www.youtube.com/shorts/{vid}",
+        "YouTube Published Date": formatted_pub_date,
         "YouTube Duration": record.get("durationText") or record.get("duration") or record.get("durationSeconds"),
         "YouTube Type": record.get("type") or "short",
         "YouTube Tags": record.get("tags"),
@@ -658,7 +687,7 @@ def build_row_values(record: dict) -> dict:
         "YouTube Thumbnail URL": record.get("thumbnailUrl") or record.get("thumbnail"),
         "YouTube Transcript": transcript,
         "YouTube Drive File ID": dl_info.get("file_id") or "",
-        "YouTube Download Status": dl_info.get("status") or "Not downloaded"
+        "YouTube Download Status": dl_info.get("status") or ""
     }
     return {k: safe_text(v) for k, v in values.items()}
 
@@ -666,10 +695,11 @@ def build_row_values(record: dict) -> dict:
 rows_to_insert = []
 for rec in new_records:
     vid = str(rec.get("videoId") or rec.get("id") or "")
-    if not vid or vid in existing_ids:
+    dl_info = download_results.get(vid)
+    if not vid or vid in existing_ids or not dl_info or not dl_info.get("filename"):
         continue
 
-    row_dict = build_row_values(rec)
+    row_dict = build_row_values(rec, dl_info)
     row = [row_dict[h] for h in headers]
     rows_to_insert.append(row)
     existing_ids.add(vid)
@@ -684,76 +714,73 @@ if rows_to_insert:
         else:
             sheet_values.insert(target_idx, new_row)
 
-worksheet.resize(rows=max(len(sheet_values), 1), cols=len(headers))
-update_resp = worksheet.update(values=sheet_values, range_name="A1", value_input_option="USER_ENTERED")
-print(f"Google Sheets API updated range: {update_resp.get('updatedRange', 'A1')} ({update_resp.get('updatedRows', len(sheet_values))} rows)")
+    worksheet.resize(rows=max(len(sheet_values), 1), cols=len(headers))
+    update_resp = worksheet.update(values=sheet_values, range_name="A1", value_input_option="USER_ENTERED")
+    print(f"Google Sheets API updated range: {update_resp.get('updatedRange', 'A1')} ({update_resp.get('updatedRows', len(sheet_values))} rows)")
 
-format_requests = [
-    {
-        "repeatCell": {
-            "range": {
-                "sheetId": worksheet.id,
-                "startRowIndex": 1,
-                "endRowIndex": max(len(sheet_values), 2),
-                "startColumnIndex": 0,
-                "endColumnIndex": len(headers)
-            },
-            "cell": {
-                "userEnteredFormat": {
-                    "wrapStrategy": "CLIP"
-                }
-            },
-            "fields": "userEnteredFormat.wrapStrategy"
+    format_requests = [
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": worksheet.id,
+                    "startRowIndex": 1,
+                    "endRowIndex": max(len(sheet_values), 2),
+                    "startColumnIndex": 0,
+                    "endColumnIndex": len(headers)
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "wrapStrategy": "CLIP"
+                    }
+                },
+                "fields": "userEnteredFormat.wrapStrategy"
+            }
+        },
+        {
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": worksheet.id,
+                    "dimension": "ROWS",
+                    "startIndex": 1,
+                    "endIndex": max(len(sheet_values), 2)
+                },
+                "properties": {
+                    "pixelSize": standard_row_height
+                },
+                "fields": "pixelSize"
+            }
         }
-    },
-    {
-        "updateDimensionProperties": {
-            "range": {
-                "sheetId": worksheet.id,
-                "dimension": "ROWS",
-                "startIndex": 1,
-                "endIndex": max(len(sheet_values), 2)
-            },
-            "properties": {
-                "pixelSize": standard_row_height
-            },
-            "fields": "pixelSize"
-        }
-    }
-]
+    ]
 
-for c_idx in range(len(headers)):
-    width_px = saved_col_widths[c_idx] if c_idx < len(saved_col_widths) else 150
-    format_requests.append({
-        "updateDimensionProperties": {
-            "range": {
-                "sheetId": worksheet.id,
-                "dimension": "COLUMNS",
-                "startIndex": c_idx,
-                "endIndex": c_idx + 1
-            },
-            "properties": {
-                "pixelSize": width_px
-            },
-            "fields": "pixelSize"
-        }
-    })
+    for c_idx in range(len(headers)):
+        width_px = saved_col_widths[c_idx] if c_idx < len(saved_col_widths) else 150
+        format_requests.append({
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": worksheet.id,
+                    "dimension": "COLUMNS",
+                    "startIndex": c_idx,
+                    "endIndex": c_idx + 1
+                },
+                "properties": {
+                    "pixelSize": width_px
+                },
+                "fields": "pixelSize"
+            }
+        })
 
-sheets_service.spreadsheets().batchUpdate(
-    spreadsheetId=SPREADSHEET_ID,
-    body={"requests": format_requests}
-).execute()
-print("Row heights and column widths locked to original dimensions (CLIP wrapping applied).")
+    sheets_service.spreadsheets().batchUpdate(
+        spreadsheetId=SPREADSHEET_ID,
+        body={"requests": format_requests}
+    ).execute()
+    print("Row heights and column widths locked to original dimensions (CLIP wrapping applied).")
 
 print("\n" + "=" * 65)
 print("                 AUTOMATION COMPLETE")
 print("=" * 65)
-print(f"Shorts collected:          {len(records)}")
-print(f"New rows inserted:         {new_rows_count} (starting right after row {highest_k_row_idx + 1})")
-print(f"Duplicates skipped:        {skipped_duplicates}")
+print(f"Cutoff date used:          > {cutoff_date.isoformat()} (from {latest_k_filename})")
+print(f"New Shorts after cutoff:   {len(new_records)}")
+print(f"New rows inserted:         {new_rows_count}")
 print(f"Videos uploaded to Drive:  {sum(1 for x in download_results.values() if x.get('file_id') and not str(x.get('status', '')).startswith('Already'))}")
 print(f"Transcript results:        {len(transcript_by_id)}")
-print(f"Spreadsheet:               {spreadsheet.title}")
-print(f"Worksheet updated:         {worksheet.title}")
-print(f"Drive folder:              {drive_folder_name}")
 print("=" * 65)
