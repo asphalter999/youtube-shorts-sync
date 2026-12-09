@@ -6,6 +6,7 @@ import time
 import random
 import subprocess
 import urllib.request
+import urllib.parse
 from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
 
@@ -29,14 +30,19 @@ TARGET_WORKSHEET_NAME = "Insta YT Gaming only"
 FALLBACK_DRIVE_FOLDER_ID = "1Sb1oJ6i5oQNv_gesWmeHg8_ouFYyQVOd"
 
 CHANNEL_URL = "https://www.youtube.com/@hesitationisdefeatt"
-APIFY_TOKEN = "apify_api_uzuqFiYUIWfRLnGD7xmlddXFs12mBR49raTj"
+APIFY_TOKEN = os.environ.get(
+    "APIFY_TOKEN",
+    "apify_api_uzuqFiYUIWfRLnGD7xmlddXFs12mBR49raTj"
+).strip()
 GOOGLE_TOKEN_JSON = os.environ["GOOGLE_TOKEN_JSON"].strip()
 
 MAIN_ACTOR = "hydedata/youtube-scraper"
 TRANSCRIPT_ACTOR = "ytapi/youtube-transcript-scraper"
+DOWNLOADER_ACTOR = "eunit/youtube-video-downloader"
 
 MAX_VIDEOS_PER_TAB = 100
 MAX_TRANSCRIPT_VIDEOS = 100
+MAX_DOWNLOAD_SIZE_MB = 150
 
 EXACT_SHEET_HEADERS = [
     "File Name",
@@ -139,6 +145,16 @@ def is_short_record(rec: dict) -> bool:
     if rec_type in ("video", "live", "stream"):
         return False
     return True
+
+
+def extract_video_id(val: str) -> str | None:
+    if not val:
+        return None
+    s = str(val).strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
+        return s
+    m = re.search(r"(?:v=|shorts/|youtu\.be/|embed/)([A-Za-z0-9_-]{11})", s)
+    return m.group(1) if m else None
 
 
 def get_actor_input_properties(actor_id: str) -> dict:
@@ -484,9 +500,7 @@ if transcript_urls:
                 item_url = item.get("url") or item.get("videoUrl") or item.get("input") or ""
                 item_id = item.get("videoId") or item.get("id")
                 if not item_id:
-                    m = re.search(r"(?:v=|shorts/|youtu\.be/)([A-Za-z0-9_-]{11})", item_url)
-                    if m:
-                        item_id = m.group(1)
+                    item_id = extract_video_id(item_url)
                 if item_id:
                     transcript_by_id[str(item_id)] = item
         print(f"Transcripts matched: {len(transcript_by_id)}")
@@ -494,7 +508,7 @@ if transcript_urls:
         print(f"Transcript actor warning (continuing): {e}")
 
 # ------------------------------------------------
-# 7. DOWNLOAD & UPLOAD VIDEO (k{N}.mp4) + THUMBNAIL (tk{N}.{ext})
+# 7. DOWNLOAD & UPLOAD VIDEO (k{N}.mp4) + THUMBNAIL (tk{N}.{ext}) VIA APIFY
 # ------------------------------------------------
 print("\n[5/6] Downloading and uploading new Shorts to Google Drive...")
 folder_info = drive_execute_with_retry(
@@ -506,12 +520,39 @@ drive_folder_name = folder_info.get("name", DRIVE_FOLDER_ID)
 print(f"Target Drive folder: {drive_folder_name}")
 
 
-def download_thumbnail_fallback(record: dict, output_dir: Path, base_name: str):
+def http_download_to_file(url: str, dest_path: Path, use_apify_auth: bool = False) -> bool:
+    if not url or not str(url).startswith("http"):
+        return False
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if use_apify_auth and "apify.com" in url:
+        headers["Authorization"] = f"Bearer {APIFY_TOKEN}"
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            with open(dest_path, "wb") as f:
+                while True:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+        return dest_path.exists() and dest_path.stat().st_size > 10240
+    except Exception as e:
+        print(f"  -> HTTP download attempt failed ({url[:70]}...): {e}")
+        dest_path.unlink(missing_ok=True)
+        return False
+
+
+def download_thumbnail_fallback(record: dict, dl_item: dict, video_path: Path, output_dir: Path, base_name: str):
     vid = str(record.get("videoId") or record.get("id") or "")
     urls = []
-    raw_thumb = record.get("thumbnailUrl") or record.get("thumbnail")
-    if isinstance(raw_thumb, str) and raw_thumb.startswith("http"):
-        urls.append(raw_thumb)
+    for src in (dl_item, record):
+        if not isinstance(src, dict):
+            continue
+        raw_thumb = src.get("thumbnailUrl") or src.get("thumbnail")
+        if isinstance(raw_thumb, str) and raw_thumb.startswith("http"):
+            urls.append(raw_thumb)
+        elif isinstance(raw_thumb, dict) and str(raw_thumb.get("url", "")).startswith("http"):
+            urls.append(raw_thumb["url"])
     if vid:
         urls.extend([
             f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
@@ -534,12 +575,194 @@ def download_thumbnail_fallback(record: dict, output_dir: Path, base_name: str):
                 return p
         except Exception:
             continue
+
+    # Last resort: extract thumbnail frame directly from downloaded MP4 with ffmpeg
+    if video_path and video_path.exists():
+        frame_path = output_dir / f"{base_name}_thumb.jpg"
+        res = subprocess.run(
+            ["ffmpeg", "-y", "-ss", "00:00:00.5", "-i", str(video_path), "-vframes", "1", "-q:v", "2", str(frame_path)],
+            capture_output=True,
+            text=True
+        )
+        if res.returncode == 0 and frame_path.exists() and frame_path.stat().st_size > 1024:
+            return frame_path
     return None
 
 
-def download_and_upload_media(record: dict, k_num: int) -> dict | None:
+def fetch_videos_via_apify(records_to_download: list[dict]) -> tuple[dict[str, dict], str | None]:
+    if not records_to_download:
+        return {}, None
+
+    target_urls = [
+        f"https://www.youtube.com/watch?v={rec.get('videoId') or rec.get('id')}"
+        for rec in records_to_download
+    ]
+    dl_props = get_actor_input_properties(DOWNLOADER_ACTOR)
+    dl_input = {
+        "startUrls": [{"url": u} for u in target_urls],
+        "maxVideos": len(target_urls),
+        "preferredQuality": "best",
+        "preferredContainer": "mp4",
+        "includeProgressiveFormats": True,
+        "includeAdaptiveFormats": True,
+        "downloadMode": "save-best-progressive",
+        "includeTranscript": False,
+        "maxDownloadSizeMb": MAX_DOWNLOAD_SIZE_MB
+    }
+    if dl_props:
+        if "startUrls" not in dl_props:
+            alt_url_key = next((c for c in ["urls", "videoUrls", "youtubeLinks", "links"] if c in dl_props), None)
+            if alt_url_key:
+                dl_input[alt_url_key] = (
+                    [{"url": u} for u in target_urls]
+                    if dl_props[alt_url_key].get("editor") == "requestListSources"
+                    else target_urls
+                )
+        q_enum = dl_props.get("preferredQuality", {}).get("enum") or []
+        if q_enum and "best" not in q_enum:
+            dl_input["preferredQuality"] = next((q for q in ["1080p", "720p", "highest"] if q in q_enum), q_enum[0])
+
+    print(f"Running {DOWNLOADER_ACTOR} for {len(target_urls)} video(s)...")
+    dl_run = apify.actor(DOWNLOADER_ACTOR).call(run_input=dl_input)
+    dl_ds_id = get_run_attr(dl_run, "default_dataset_id", "defaultDatasetId")
+    dl_kv_id = get_run_attr(dl_run, "default_key_value_store_id", "defaultKeyValueStoreId")
+
+    items_by_vid = {}
+    if dl_ds_id:
+        for item in apify.dataset(dl_ds_id).iterate_items():
+            if not isinstance(item, dict):
+                continue
+            vid = (
+                extract_video_id(item.get("videoId"))
+                or extract_video_id(item.get("id"))
+                or extract_video_id(item.get("url"))
+                or extract_video_id(item.get("originalUrl"))
+                or extract_video_id(item.get("inputUrl"))
+            )
+            if vid:
+                items_by_vid[vid] = item
+    print(f"Downloader actor returned {len(items_by_vid)} item(s).")
+    return items_by_vid, dl_kv_id
+
+
+def save_apify_video_to_disk(dl_item: dict, kv_store_id: str | None, output_dir: Path, base_name: str) -> Path:
+    final_mp4 = output_dir / f"{base_name}.mp4"
+    status = str(dl_item.get("status") or "").lower()
+    if status == "error":
+        raise RuntimeError(f"Apify downloader reported error: {dl_item.get('error') or dl_item.get('message') or dl_item}")
+
+    # 1) Check saved file in Apify Key-Value Store (selectedDownload)
+    selected = dl_item.get("selectedDownload")
+    if isinstance(selected, dict):
+        for url_key in ("downloadUrl", "url", "publicUrl", "fileUrl", "keyValueStoreUrl"):
+            candidate_url = selected.get(url_key)
+            if candidate_url and http_download_to_file(str(candidate_url), final_mp4, use_apify_auth=True):
+                return final_mp4
+
+        rec_key = selected.get("key") or selected.get("recordKey") or selected.get("fileName")
+        store_id = selected.get("keyValueStoreId") or kv_store_id
+        if rec_key and store_id:
+            kv_url = (
+                f"https://api.apify.com/v2/key-value-stores/{store_id}/records/"
+                f"{urllib.parse.quote(str(rec_key), safe='')}?token={APIFY_TOKEN}"
+            )
+            if http_download_to_file(kv_url, final_mp4, use_apify_auth=True):
+                return final_mp4
+
+    # 2) Fallback: Direct progressive MP4 format URLs from dataset item
+    formats = dl_item.get("formats") or []
+    if isinstance(formats, list):
+        prog_formats = [
+            f for f in formats
+            if isinstance(f, dict)
+            and (f.get("downloadUrl") or f.get("url"))
+            and (
+                str(f.get("streamType") or "").lower() == "progressive"
+                or (f.get("hasAudio") and f.get("hasVideo"))
+                or f.get("itag") in (22, 18)
+            )
+        ]
+        prog_formats.sort(
+            key=lambda f: (
+                1 if str(f.get("container") or f.get("ext") or "").lower() == "mp4" else 0,
+                int(f.get("height") or 0),
+                int(f.get("bitrate") or 0)
+            ),
+            reverse=True
+        )
+        for fmt in prog_formats:
+            fmt_url = fmt.get("downloadUrl") or fmt.get("url")
+            raw_ext = str(fmt.get("container") or fmt.get("ext") or "mp4").lower().lstrip(".")
+            tmp_path = output_dir / f"{base_name}_prog.{raw_ext}"
+            if http_download_to_file(str(fmt_url), tmp_path, use_apify_auth=False):
+                if tmp_path.suffix.lower() == ".mp4":
+                    tmp_path.rename(final_mp4)
+                    return final_mp4
+                res = subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(tmp_path), "-c", "copy", str(final_mp4)],
+                    capture_output=True,
+                    text=True
+                )
+                tmp_path.unlink(missing_ok=True)
+                if res.returncode == 0 and final_mp4.exists():
+                    return final_mp4
+
+        # 3) Fallback: Mux best adaptive video + best adaptive audio with ffmpeg
+        video_streams = [
+            f for f in formats
+            if isinstance(f, dict)
+            and (f.get("downloadUrl") or f.get("url"))
+            and ("video" in str(f.get("streamType") or f.get("mimeType") or "").lower() or f.get("height"))
+            and not f.get("hasAudio")
+        ]
+        audio_streams = [
+            f for f in formats
+            if isinstance(f, dict)
+            and (f.get("downloadUrl") or f.get("url"))
+            and ("audio" in str(f.get("streamType") or f.get("mimeType") or "").lower())
+            and not f.get("height")
+        ]
+        video_streams.sort(
+            key=lambda f: (
+                1 if str(f.get("container") or f.get("ext") or "").lower() == "mp4" else 0,
+                int(f.get("height") or 0),
+                int(f.get("bitrate") or 0)
+            ),
+            reverse=True
+        )
+        audio_streams.sort(
+            key=lambda f: (
+                1 if str(f.get("container") or f.get("ext") or "").lower() in ("m4a", "mp4") else 0,
+                int(f.get("audioBitrate") or f.get("bitrate") or 0)
+            ),
+            reverse=True
+        )
+        if video_streams and audio_streams:
+            v_tmp = output_dir / f"{base_name}_v.mp4"
+            a_tmp = output_dir / f"{base_name}_a.m4a"
+            v_ok = http_download_to_file(str(video_streams[0].get("downloadUrl") or video_streams[0].get("url")), v_tmp)
+            a_ok = http_download_to_file(str(audio_streams[0].get("downloadUrl") or audio_streams[0].get("url")), a_tmp)
+            if v_ok and a_ok:
+                res = subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(v_tmp), "-i", str(a_tmp), "-c", "copy", str(final_mp4)],
+                    capture_output=True,
+                    text=True
+                )
+                v_tmp.unlink(missing_ok=True)
+                a_tmp.unlink(missing_ok=True)
+                if res.returncode == 0 and final_mp4.exists():
+                    return final_mp4
+
+    raise RuntimeError(f"Could not download video stream from Apify result (keys: {list(dl_item.keys())}).")
+
+
+def download_and_upload_media(
+    record: dict,
+    dl_item: dict | None,
+    kv_store_id: str | None,
+    k_num: int
+) -> dict | None:
     vid = str(record.get("videoId") or record.get("id"))
-    video_url = f"https://www.youtube.com/watch?v={vid}"
     base_name = f"k{k_num}"
     video_drive_name = f"{base_name}.mp4"
 
@@ -548,60 +771,22 @@ def download_and_upload_media(record: dict, k_num: int) -> dict | None:
     for stale in output_dir.glob(f"{base_name}*"):
         stale.unlink(missing_ok=True)
 
-    client_strategies = [
-        ["--js-runtimes", "node", "--extractor-args", "youtube:player_client=android,web"],
-        ["--js-runtimes", "node", "--extractor-args", "youtube:player_client=ios,web"],
-        ["--js-runtimes", "node"]
-    ]
-
-    downloaded_ok = False
-    last_err = ""
-    for extra_args in client_strategies:
-        for stale in output_dir.glob(f"{base_name}*"):
-            stale.unlink(missing_ok=True)
-        cmd = [
-            sys.executable, "-m", "yt_dlp",
-            *extra_args,
-            "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-            "--merge-output-format", "mp4",
-            "--write-thumbnail",
-            "--no-playlist",
-            "--no-warnings",
-            "-o", str(output_dir / f"{base_name}.%(ext)s"),
-            video_url
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode == 0:
-            downloaded_ok = True
-            break
-        last_err = (res.stderr or res.stdout or "").strip()
-
     try:
-        if not downloaded_ok:
-            raise RuntimeError(f"yt-dlp failed for {vid}: {last_err[-400:]}")
+        if not dl_item:
+            raise RuntimeError(f"Apify downloader returned no item for {vid}.")
 
-        video_files = [
-            f for f in output_dir.glob(f"{base_name}.*")
-            if f.is_file() and f.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}
-        ]
-        if not video_files:
-            raise FileNotFoundError(f"No video file produced by yt-dlp for {vid}.")
+        video_file = save_apify_video_to_disk(dl_item, kv_store_id, output_dir, base_name)
 
         uploaded_video = drive_execute_with_retry(
             drive_service.files().create(
                 body={"name": video_drive_name, "parents": [DRIVE_FOLDER_ID], "description": f"YouTube ID: {vid}"},
-                media_body=MediaFileUpload(str(video_files[0]), resumable=True),
+                media_body=MediaFileUpload(str(video_file), resumable=True),
                 fields="id,name"
             )
         )
         print(f"Uploaded video:     {uploaded_video['name']}")
 
-        thumb_files = [
-            f for f in output_dir.glob(f"{base_name}*")
-            if f.is_file() and f.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-        ]
-        thumb_file = thumb_files[0] if thumb_files else download_thumbnail_fallback(record, output_dir, base_name)
-
+        thumb_file = download_thumbnail_fallback(record, dl_item, video_file, output_dir, base_name)
         if thumb_file and thumb_file.exists():
             thumb_drive_name = f"t{base_name}{thumb_file.suffix.lower()}"
             uploaded_thumb = drive_execute_with_retry(
@@ -627,6 +812,8 @@ def download_and_upload_media(record: dict, k_num: int) -> dict | None:
 
 
 download_results = {}
+records_needing_download = []
+
 for rec in new_records:
     vid = str(rec.get("videoId") or rec.get("id"))
     if vid in existing_drive_yt_map:
@@ -637,10 +824,15 @@ for rec in new_records:
             "file_id": existing_file["id"],
             "status": f"Already in Drive: {existing_file['name']}"
         }
-        continue
+    else:
+        records_needing_download.append(rec)
 
+apify_dl_items, apify_dl_kv_id = fetch_videos_via_apify(records_needing_download)
+
+for rec in records_needing_download:
+    vid = str(rec.get("videoId") or rec.get("id"))
     next_k = current_k + 1
-    result = download_and_upload_media(rec, next_k)
+    result = download_and_upload_media(rec, apify_dl_items.get(vid), apify_dl_kv_id, next_k)
     if result is not None and result.get("filename"):
         current_k = next_k
         download_results[vid] = result
