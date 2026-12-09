@@ -42,6 +42,7 @@ DOWNLOADER_ACTOR = "memo23/youtube-video-downloader"
 
 MAX_VIDEOS_PER_TAB = 100
 MAX_TRANSCRIPT_VIDEOS = 100
+MAX_DOWNLOADS_PER_RUN = 3
 
 EXACT_SHEET_HEADERS = [
     "File Name",
@@ -323,7 +324,7 @@ if latest_dt is None:
 cutoff_date: date = latest_dt.date()
 
 print(f"Latest file in sheet:        {latest_k_filename} (sheet row {highest_k_row_idx + 1})")
-print(f"Latest upload date in sheet: {latest_k_raw_date} -> cutoff > {cutoff_date.isoformat()}")
+print(f"Latest upload date in sheet: {latest_k_raw_date} -> cutoff >= {cutoff_date.isoformat()}")
 print(f"Drive Folder ID from sheet:  {DRIVE_FOLDER_ID}")
 print(f"Existing YouTube IDs count:  {len(existing_ids)}")
 
@@ -359,9 +360,9 @@ current_k = max(max_k_in_sheet, max_k_in_drive)
 print(f"Next new video will be named: k{current_k + 1}.mp4 (thumbnail: tk{current_k + 1}.<ext>)")
 
 # ------------------------------------------------
-# 5. SCRAPE SHORTS & FILTER STRICTLY AFTER LATEST SHEET DATE
+# 5. SCRAPE SHORTS & FILTER FROM LATEST SHEET DATE ONWARD
 # ------------------------------------------------
-print("\n[3/6] Checking channel for new Shorts uploaded after", cutoff_date.isoformat(), "...")
+print("\n[3/6] Checking channel for new Shorts uploaded on or after", cutoff_date.isoformat(), "...")
 apify = ApifyClient(APIFY_TOKEN)
 main_props = get_actor_input_properties(MAIN_ACTOR)
 
@@ -412,7 +413,7 @@ print(f"Scraped {len(all_records)} raw items from Shorts tab.")
 
 records_by_id = {}
 skipped_non_short = 0
-skipped_on_or_before_cutoff = 0
+skipped_before_cutoff = 0
 skipped_duplicates = 0
 
 for rec in all_records:
@@ -433,9 +434,8 @@ for rec in all_records:
         print(f"  -> Skipping {vid_str}: unparseable publish date ({raw_pub}).")
         continue
 
-    # Strictly AFTER the date of the latest k-file in the spreadsheet
-    if pub_dt.date() <= cutoff_date:
-        skipped_on_or_before_cutoff += 1
+    if pub_dt.date() < cutoff_date:
+        skipped_before_cutoff += 1
         continue
 
     if vid_str in existing_ids or vid_str in records_by_id:
@@ -452,14 +452,14 @@ new_records.sort(
 )
 
 print(
-    f"New Shorts strictly after {cutoff_date.isoformat()}: {len(new_records)} "
-    f"(skipped: {skipped_on_or_before_cutoff} on/before {cutoff_date.isoformat()}, "
+    f"New Shorts on/after {cutoff_date.isoformat()}: {len(new_records)} "
+    f"(skipped: {skipped_before_cutoff} before {cutoff_date.isoformat()}, "
     f"{skipped_duplicates} duplicates, {skipped_non_short} non-shorts)"
 )
 
 if not new_records:
     print("\n" + "=" * 65)
-    print("   NO NEW SHORTS PUBLISHED AFTER", cutoff_date.isoformat(), "— NOTHING TO DO")
+    print("   NO NEW SHORTS PUBLISHED ON/AFTER", cutoff_date.isoformat(), "— NOTHING TO DO")
     print("=" * 65)
     sys.exit(0)
 
@@ -866,6 +866,13 @@ for rec in new_records:
     else:
         records_needing_download.append(rec)
 
+if len(records_needing_download) > MAX_DOWNLOADS_PER_RUN:
+    print(
+        f"Capping Apify download batch to {MAX_DOWNLOADS_PER_RUN} video(s) "
+        f"({len(records_needing_download) - MAX_DOWNLOADS_PER_RUN} remaining will process on next run)."
+    )
+    records_needing_download = records_needing_download[:MAX_DOWNLOADS_PER_RUN]
+
 apify_dl_items, apify_dl_kv_id = fetch_videos_via_apify(records_needing_download)
 
 for rec in records_needing_download:
@@ -1009,8 +1016,8 @@ if rows_to_insert:
 print("\n" + "=" * 65)
 print("                 AUTOMATION COMPLETE")
 print("=" * 65)
-print(f"Cutoff date used:          > {cutoff_date.isoformat()} (from {latest_k_filename})")
-print(f"New Shorts after cutoff:   {len(new_records)}")
+print(f"Cutoff date used:          >= {cutoff_date.isoformat()} (from {latest_k_filename})")
+print(f"New Shorts on/after cutoff:{len(new_records)}")
 print(f"New rows inserted:         {new_rows_count}")
 print(f"Videos uploaded to Drive:  {sum(1 for x in download_results.values() if x.get('file_id') and not str(x.get('status', '')).startswith('Already'))}")
 print(f"Transcript results:        {len(transcript_by_id)}")
