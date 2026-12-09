@@ -3,7 +3,7 @@ name: Weekly YouTube Shorts Sync
 on:
   schedule:
     # Runs every Monday at 07:00 UTC (08:00 AM CET in Germany)
-    - cron: '0 7 * * 1'
+    - cron: '0 2 * * 1,5'
   workflow_dispatch:
 
 jobs:
