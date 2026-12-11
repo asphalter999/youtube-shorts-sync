@@ -1,10 +1,18 @@
-name: Weekly YouTube Shorts Sync
+name: Multi-Channel YouTube Shorts Sync
 
 on:
   schedule:
-    # Runs every Monday at 07:00 UTC (08:00 AM CET in Germany)
-    - cron: '0 2 * * 1,5'
+    # Channel 1 (Gaming): 4 days/week on alternate days (Mon, Wed, Fri, Sun)
+    - cron: '0 2 * * 1,3,5,0'
+    # Channel 2 (Gyroneer): 4 days/week on alternate days (Tue, Thu, Sat + offset run)
+    - cron: '0 2 * * 2,4,6'
+    - cron: '0 14 * * 2'
   workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Channel to sync (all, gaming, gyroneer)'
+        required: false
+        default: 'all'
 
 jobs:
   sync-shorts:
@@ -34,4 +42,15 @@ jobs:
       - name: Run YouTube Automation Script
         env:
           GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
-        run: python main.py
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          GAMING_CHANNEL_URL: https://www.youtube.com/@hesitationisdefeatt
+          GYRONEER_CHANNEL_URL: https://www.youtube.com/@Gyroneer
+          GYRONEER_DRIVE_FOLDER_ID: ${{ secrets.GYRONEER_DRIVE_FOLDER_ID }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.channel }}" ]; then
+            python main.py "${{ github.event.inputs.channel }}"
+          elif [ "${{ github.event.schedule }}" = "0 2 * * 1,3,5,0" ]; then
+            python main.py gaming
+          else
+            python main.py gyroneer
+          fi
