@@ -18,6 +18,9 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+
 print("=" * 65)
 print("       MULTI-CHANNEL YOUTUBE -> DRIVE -> SHEET SYNC")
 print("=" * 65)
@@ -61,7 +64,10 @@ DOWNLOADER_ACTOR = "memo23/youtube-video-downloader"
 
 MAX_VIDEOS_PER_TAB = int(os.environ.get("MAX_VIDEOS_PER_TAB", "100"))
 MAX_TRANSCRIPT_VIDEOS = int(os.environ.get("MAX_TRANSCRIPT_VIDEOS", "100"))
-MAX_DOWNLOADS_PER_RUN = int(os.environ.get("MAX_DOWNLOADS_PER_RUN", "5"))
+# Apify free tier on memo23/youtube-video-downloader caps at 3 videos per run.
+MAX_DOWNLOADS_PER_RUN = int(os.environ.get("MAX_DOWNLOADS_PER_RUN", "3"))
+# Keep False so videos already uploaded to Drive are never re-inserted into the Sheet.
+REINSERT_EXISTING_DRIVE_FILES = os.environ.get("REINSERT_EXISTING_DRIVE_FILES", "false").strip().lower() == "true"
 
 EXACT_SHEET_HEADERS = [
     "File Name",
@@ -91,40 +97,60 @@ SCOPES = [
 # 2. DATE & RECORD PARSING HELPERS
 # ------------------------------------------------
 def parse_publish_date(raw_val) -> datetime | None:
-    if not raw_val:
+    if raw_val is None or raw_val == "":
         return None
+
+    # Handle Unix timestamps (seconds or milliseconds)
+    if isinstance(raw_val, (int, float)):
+        ts = float(raw_val)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            return None
+
     s = str(raw_val).strip()
     if not s:
         return None
 
+    if re.fullmatch(r"\d{10,13}", s):
+        ts = float(s)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            pass
+
     now_utc = datetime.now(timezone.utc)
     s_low = s.lower()
 
-    if "just now" in s_low or "today" in s_low:
+    if "just now" in s_low or "today" in s_low or "moments ago" in s_low:
         return now_utc
     if "yesterday" in s_low:
         return now_utc - timedelta(days=1)
 
     rel_match = re.search(
-        r"(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago",
+        r"(\d+)\s*(second|sec|s|minute|min|m|hour|hr|h|day|d|week|wk|w|month|mo|year|yr|y)s?\s*ago",
         s_low
     )
     if rel_match:
         qty = int(rel_match.group(1))
         unit = rel_match.group(2)
-        if unit == "second":
+        if unit in ("second", "sec", "s"):
             return now_utc - timedelta(seconds=qty)
-        if unit == "minute":
+        if unit in ("minute", "min", "m"):
             return now_utc - timedelta(minutes=qty)
-        if unit == "hour":
+        if unit in ("hour", "hr", "h"):
             return now_utc - timedelta(hours=qty)
-        if unit == "day":
+        if unit in ("day", "d"):
             return now_utc - timedelta(days=qty)
-        if unit == "week":
+        if unit in ("week", "wk", "w"):
             return now_utc - timedelta(weeks=qty)
-        if unit == "month":
+        if unit in ("month", "mo"):
             return now_utc - timedelta(days=qty * 30)
-        if unit == "year":
+        if unit in ("year", "yr", "y"):
             return now_utc - timedelta(days=qty * 365)
 
     try:
@@ -141,6 +167,7 @@ def parse_publish_date(raw_val) -> datetime | None:
         "%d.%m.%Y",
         "%Y/%m/%d",
         "%d-%m-%Y",
+        "%d/%m/%Y",
         "%m/%d/%Y",
         "%b %d, %Y",
         "%B %d, %Y",
@@ -149,6 +176,22 @@ def parse_publish_date(raw_val) -> datetime | None:
             return datetime.strptime(s[:20], fmt).replace(tzinfo=timezone.utc)
         except ValueError:
             continue
+    return None
+
+
+def get_raw_publish_field(rec: dict):
+    for key in (
+        "publishedDate",
+        "publishedAt",
+        "publishDate",
+        "uploadDate",
+        "date",
+        "publishedTimeText",
+        "timestamp",
+    ):
+        val = rec.get(key)
+        if val not in (None, ""):
+            return val
     return None
 
 
@@ -166,7 +209,7 @@ def is_short_record(rec: dict) -> bool:
     return True
 
 
-def extract_video_id(val: str) -> str | None:
+def extract_video_id(val) -> str | None:
     if not val:
         return None
     s = str(val).strip()
@@ -174,6 +217,12 @@ def extract_video_id(val: str) -> str | None:
         return s
     m = re.search(r"(?:v=|shorts/|youtu\.be/|embed/)([A-Za-z0-9_-]{11})", s)
     return m.group(1) if m else None
+
+
+def normalize_title(val) -> str:
+    if not val:
+        return ""
+    return re.sub(r"\s+", " ", str(val).strip().lower())
 
 
 def get_actor_input_properties(actor_id: str) -> dict:
@@ -335,7 +384,7 @@ def http_download_to_file(url: str, dest_path: Path, use_apify_auth: bool = Fals
 
 
 def download_thumbnail_fallback(record: dict, dl_item: dict, video_path: Path, output_dir: Path, base_name: str):
-    vid = str(record.get("videoId") or record.get("id") or "")
+    vid = extract_video_id(record.get("videoId") or record.get("id") or record.get("url")) or ""
     urls = []
     for src in (dl_item, record):
         if not isinstance(src, dict):
@@ -385,7 +434,7 @@ def fetch_videos_via_apify(records_to_download: list[dict]) -> tuple[dict[str, d
         return {}, None
 
     target_urls = [
-        f"https://www.youtube.com/shorts/{rec.get('videoId') or rec.get('id')}"
+        f"https://www.youtube.com/shorts/{extract_video_id(rec.get('videoId') or rec.get('id') or rec.get('url'))}"
         for rec in records_to_download
     ]
     dl_props = get_actor_input_properties(DOWNLOADER_ACTOR)
@@ -421,7 +470,7 @@ def fetch_videos_via_apify(records_to_download: list[dict]) -> tuple[dict[str, d
     else:
         dl_input = {"videoUrls": target_urls}
 
-    print(f"Running {DOWNLOADER_ACTOR} for {len(target_urls)} video(s)...")
+    print(f"Running {DOWNLOADER_ACTOR} for {len(target_urls)} video(s): {target_urls}")
     dl_run = apify.actor(DOWNLOADER_ACTOR).call(run_input=dl_input)
     dl_ds_id = get_run_attr(dl_run, "default_dataset_id", "defaultDatasetId")
     dl_kv_id = get_run_attr(dl_run, "default_key_value_store_id", "defaultKeyValueStoreId")
@@ -568,7 +617,7 @@ def download_and_upload_media(
     prefix: str,
     num: int
 ) -> dict | None:
-    vid = str(record.get("videoId") or record.get("id"))
+    vid = extract_video_id(record.get("videoId") or record.get("id") or record.get("url")) or str(record.get("videoId") or record.get("id"))
     base_name = f"{prefix}{num}"
     video_drive_name = f"{base_name}.mp4"
 
@@ -590,7 +639,7 @@ def download_and_upload_media(
                 fields="id,name"
             )
         )
-        print(f"Uploaded video:     {uploaded_video['name']}")
+        print(f"Uploaded video:     {uploaded_video['name']} (YouTube ID: {vid})")
 
         thumb_file = download_thumbnail_fallback(record, dl_item, video_file, output_dir, base_name)
         if thumb_file and thumb_file.exists():
@@ -680,25 +729,37 @@ def run_channel_sync(cfg: dict):
         ])
 
     fn_col_idx = col_index["File Name"]
+    title_col_idx = col_index["Title"]
     pub_col_idx = col_index["YouTube Published Date"]
     folder_col_idx = col_index["Drive Folder ID"]
     yt_id_col_idx = col_index["YouTube Video ID"]
+    yt_url_col_idx = col_index["YouTube Video URL"]
 
     num_pattern = re.compile(rf"^{re.escape(prefix)}[-_]?(\d+)(?:\.[^.]+)?$", re.IGNORECASE)
 
     max_num_in_sheet = 0
     highest_row_idx = 0
-    latest_filename = ""
     latest_raw_date = ""
     latest_folder_id = ""
     fallback_sheet_folder_id = ""
     latest_parsed_dt = None
     existing_ids = set()
+    existing_titles = set()
 
     for row_idx, row in enumerate(sheet_values[1:], start=1):
-        vid = row[yt_id_col_idx].strip()
-        if vid:
-            existing_ids.add(vid)
+        vid_from_id = extract_video_id(row[yt_id_col_idx])
+        vid_from_url = extract_video_id(row[yt_url_col_idx])
+        if vid_from_id:
+            existing_ids.add(vid_from_id)
+        if vid_from_url:
+            existing_ids.add(vid_from_url)
+        raw_vid_cell = row[yt_id_col_idx].strip()
+        if raw_vid_cell:
+            existing_ids.add(raw_vid_cell)
+
+        norm_title = normalize_title(row[title_col_idx])
+        if norm_title:
+            existing_titles.add(norm_title)
 
         f_id = row[folder_col_idx].strip()
         if f_id and not fallback_sheet_folder_id:
@@ -717,7 +778,6 @@ def run_channel_sync(cfg: dict):
                 if val >= max_num_in_sheet:
                     max_num_in_sheet = val
                     highest_row_idx = row_idx
-                    latest_filename = fname
                     latest_raw_date = raw_pub
                     latest_folder_id = f_id
             elif highest_row_idx == 0:
@@ -730,11 +790,13 @@ def run_channel_sync(cfg: dict):
         )
 
     effective_dt = parse_publish_date(latest_raw_date) or latest_parsed_dt
-    cutoff_date: date = effective_dt.date() if effective_dt else date.min
+    # 1-day lookback buffer protects against UTC vs local upload date shifts;
+    # strict Sheet + Drive + Title deduplication prevents re-adding old videos.
+    cutoff_date: date = (effective_dt.date() - timedelta(days=1)) if effective_dt else date.min
 
     existing_drive_yt_map = {}
     max_num_in_drive = 0
-    yt_desc_pattern = re.compile(r"YouTube ID:\s*([A-Za-z0-9_-]+)", re.IGNORECASE)
+    yt_desc_pattern = re.compile(r"YouTube ID:\s*([A-Za-z0-9_-]{11})", re.IGNORECASE)
 
     page_token = None
     while True:
@@ -760,7 +822,12 @@ def run_channel_sync(cfg: dict):
             break
 
     current_num = max(max_num_in_sheet, max_num_in_drive)
-    print(f"Cutoff date: >= {cutoff_date.isoformat()} | Next file: {prefix}{current_num + 1}.mp4")
+    print(
+        f"Existing IDs in Sheet: {len(existing_ids)} | "
+        f"Existing IDs in Drive: {len(existing_drive_yt_map)} | "
+        f"Cutoff date: >= {cutoff_date.isoformat()} | "
+        f"Next file: {prefix}{current_num + 1}.mp4"
+    )
 
     all_records = []
     actor_run = apify.actor(MAIN_ACTOR).call(run_input=build_main_actor_input(channel_url, "shorts"))
@@ -770,41 +837,84 @@ def run_channel_sync(cfg: dict):
     print(f"Scraped {len(all_records)} raw items from Shorts tab.")
 
     records_by_id = {}
-    for rec in all_records:
+    skipped_sheet_dup = 0
+    skipped_drive_dup = 0
+    skipped_title_dup = 0
+    skipped_old = 0
+    skipped_non_short = 0
+
+    for idx, rec in enumerate(all_records):
         if not (isinstance(rec, dict) and rec.get("status") in (None, "", "ok", "OK")):
             continue
-        vid = rec.get("videoId") or rec.get("id")
+        vid = extract_video_id(rec.get("videoId") or rec.get("id") or rec.get("url") or rec.get("videoUrl"))
         if not vid:
             continue
-        vid_str = str(vid).strip()
         if not is_short_record(rec):
+            skipped_non_short += 1
             continue
-        raw_pub = rec.get("publishedDate") or rec.get("publishedAt") or rec.get("uploadDate") or rec.get("date")
-        pub_dt = parse_publish_date(raw_pub)
-        if pub_dt is None or pub_dt.date() < cutoff_date:
+        if vid in existing_ids or vid in records_by_id:
+            skipped_sheet_dup += 1
             continue
-        if vid_str in existing_ids or vid_str in records_by_id:
+        if vid in existing_drive_yt_map and not REINSERT_EXISTING_DRIVE_FILES:
+            skipped_drive_dup += 1
             continue
-        records_by_id[vid_str] = rec
 
-    new_records = list(records_by_id.values())
-    new_records.sort(
-        key=lambda r: parse_publish_date(
-            r.get("publishedDate") or r.get("publishedAt") or r.get("uploadDate") or r.get("date")
-        ) or datetime.min.replace(tzinfo=timezone.utc)
+        norm_title = normalize_title(rec.get("title"))
+        if norm_title and norm_title in existing_titles:
+            skipped_title_dup += 1
+            print(f"  -> Skipping {vid}: title already exists in Sheet ({rec.get('title')!r})")
+            continue
+
+        raw_pub = get_raw_publish_field(rec)
+        pub_dt = parse_publish_date(raw_pub)
+        # If YouTube/Apify omitted a parseable date on one of the newest items (top 5),
+        # keep it instead of silently dropping a freshly uploaded video.
+        if pub_dt is not None and pub_dt.date() < cutoff_date:
+            skipped_old += 1
+            continue
+        if pub_dt is None and idx >= 5:
+            skipped_old += 1
+            continue
+
+        rec["_normalized_vid"] = vid
+        rec["_parsed_pub_dt"] = pub_dt or datetime.now(timezone.utc)
+        records_by_id[vid] = rec
+
+    print(
+        f"Filter summary -> new: {len(records_by_id)}, "
+        f"sheet_dups: {skipped_sheet_dup}, drive_dups: {skipped_drive_dup}, "
+        f"title_dups: {skipped_title_dup}, older_than_cutoff: {skipped_old}, "
+        f"non_shorts: {skipped_non_short}"
     )
+
+    # Sort oldest-to-newest, then if more than MAX_DOWNLOADS_PER_RUN exist,
+    # prioritize the NEWEST videos so fresh uploads are never starved by Apify's 3-video cap.
+    new_records = list(records_by_id.values())
+    new_records.sort(key=lambda r: r["_parsed_pub_dt"])
 
     if not new_records:
         print(f"No new Shorts on/after {cutoff_date.isoformat()} for {cfg['key']}.")
         return
 
+    if len(new_records) > MAX_DOWNLOADS_PER_RUN:
+        dropped = [r["_normalized_vid"] for r in new_records[:-MAX_DOWNLOADS_PER_RUN]]
+        new_records = new_records[-MAX_DOWNLOADS_PER_RUN:]
+        print(
+            f"Capping batch to newest {MAX_DOWNLOADS_PER_RUN} video(s) to stay within downloader limit. "
+            f"Deferred older ID(s): {dropped}"
+        )
+
+    print(
+        "Queued for sync (oldest -> newest): "
+        + ", ".join(f"{r['_normalized_vid']} ({r['_parsed_pub_dt'].strftime('%Y-%m-%d')})" for r in new_records)
+    )
+
     transcript_by_id = {}
     transcript_urls = []
     for r in [rec for rec in new_records if not rec.get("transcript")][:MAX_TRANSCRIPT_VIDEOS]:
-        vid = r.get("videoId") or r.get("id")
-        url = r.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else None)
-        if url:
-            transcript_urls.append(url)
+        vid = r["_normalized_vid"]
+        url = r.get("url") or f"https://www.youtube.com/watch?v={vid}"
+        transcript_urls.append(url)
 
     if transcript_urls:
         t_props = get_actor_input_properties(TRANSCRIPT_ACTOR)
@@ -826,9 +936,9 @@ def run_channel_sync(cfg: dict):
             if t_ds_id:
                 for item in apify.dataset(t_ds_id).iterate_items():
                     item_url = item.get("url") or item.get("videoUrl") or item.get("input") or ""
-                    item_id = item.get("videoId") or item.get("id") or extract_video_id(item_url)
+                    item_id = extract_video_id(item.get("videoId") or item.get("id") or item_url)
                     if item_id:
-                        transcript_by_id[str(item_id)] = item
+                        transcript_by_id[item_id] = item
         except Exception as e:
             print(f"Transcript actor warning (continuing): {e}")
 
@@ -841,7 +951,7 @@ def run_channel_sync(cfg: dict):
     download_results = {}
     records_needing_download = []
     for rec in new_records:
-        vid = str(rec.get("videoId") or rec.get("id"))
+        vid = rec["_normalized_vid"]
         if vid in existing_drive_yt_map:
             existing_file = existing_drive_yt_map[vid]
             download_results[vid] = {
@@ -852,13 +962,10 @@ def run_channel_sync(cfg: dict):
         else:
             records_needing_download.append(rec)
 
-    if len(records_needing_download) > MAX_DOWNLOADS_PER_RUN:
-        records_needing_download = records_needing_download[:MAX_DOWNLOADS_PER_RUN]
-
     apify_dl_items, apify_dl_kv_id = fetch_videos_via_apify(records_needing_download)
 
     for rec in records_needing_download:
-        vid = str(rec.get("videoId") or rec.get("id"))
+        vid = rec["_normalized_vid"]
         next_num = current_num + 1
         result = download_and_upload_media(rec, apify_dl_items.get(vid), apify_dl_kv_id, drive_folder_id, prefix, next_num)
         if result is not None and result.get("filename"):
@@ -867,7 +974,7 @@ def run_channel_sync(cfg: dict):
 
     rows_to_insert = []
     for rec in new_records:
-        vid = str(rec.get("videoId") or rec.get("id") or "")
+        vid = rec["_normalized_vid"]
         dl_info = download_results.get(vid)
         if not vid or vid in existing_ids or not dl_info or not dl_info.get("filename"):
             continue
@@ -876,8 +983,8 @@ def run_channel_sync(cfg: dict):
         transcript = str(
             rec.get("transcript") or t_rec.get("transcript") or t_rec.get("text") or t_rec.get("fullText") or ""
         )[:45000]
-        raw_pub = rec.get("publishedDate") or rec.get("publishedAt") or rec.get("uploadDate") or rec.get("date")
-        pub_dt = parse_publish_date(raw_pub)
+        raw_pub = get_raw_publish_field(rec)
+        pub_dt = parse_publish_date(raw_pub) or rec["_parsed_pub_dt"]
         formatted_pub_date = pub_dt.strftime("%Y-%m-%d") if pub_dt else safe_text(raw_pub)
 
         row_dict = {
@@ -904,13 +1011,23 @@ def run_channel_sync(cfg: dict):
         insert_pos = highest_row_idx + 1
         for offset, new_row in enumerate(rows_to_insert):
             target_idx = insert_pos + offset
-            if target_idx < len(sheet_values) and all(cell.strip() == "" for cell in sheet_values[target_idx]):
+            # Treat a row as empty if every cell EXCEPT Drive Folder ID is blank
+            is_template_empty = (
+                target_idx < len(sheet_values)
+                and all(
+                    cell.strip() == ""
+                    for c_i, cell in enumerate(sheet_values[target_idx])
+                    if c_i != folder_col_idx
+                )
+            )
+            if is_template_empty:
                 sheet_values[target_idx] = new_row
             else:
                 sheet_values.insert(target_idx, new_row)
 
         worksheet.resize(rows=max(len(sheet_values), 1), cols=len(headers))
-        worksheet.update(values=sheet_values, range_name="A1", value_input_option="USER_ENTERED")
+        # RAW prevents Sheets from reformatting YYYY-MM-DD dates or IDs starting with '-'
+        worksheet.update(values=sheet_values, range_name="A1", value_input_option="RAW")
 
         format_requests = [
             {
@@ -958,6 +1075,8 @@ def run_channel_sync(cfg: dict):
             body={"requests": format_requests}
         ).execute()
         print(f"Inserted {len(rows_to_insert)} row(s) into '{tab_name}'.")
+    else:
+        print(f"No rows inserted into '{tab_name}' (all queued downloads failed or were already synced).")
 
 
 def main():
